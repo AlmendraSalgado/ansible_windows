@@ -1,0 +1,319 @@
+{#- =========================================================================
+    Windows: evaluates collected data into {"results": [...]}
+      {key, group, name, status, value, expected, detail}
+    status: PASS | WARN | FAIL | INFO | SKIP
+    ========================================================================= -#}
+{%- macro add(ns, group, name, status, value='', expected='', detail='') -%}
+{%-   set ns.r = ns.r + [{'key': group ~ '|' ~ name, 'group': group, 'name': name, 'status': status,
+                          'value': value | string, 'expected': expected | string, 'detail': detail | string}] -%}
+{%- endmacro -%}
+{%- macro section_error(ns, group, data) -%}
+{%-   if data is mapping and data.error is defined -%}
+{{-     add(ns, group, 'Data collection', 'WARN', 'probe failed', '', data.error) -}}
+{%-   endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(r=[]) -%}
+{%- set post = ppv_phase == 'post' -%}
+{%- set snap = ppv_snapshot | default({}, true) -%}
+{%- set has_snap = post and (snap | length > 0) -%}
+{%- set st = ppv_state -%}
+{%- set w = ppv_win -%}
+{%- set en = ppv_checks_enabled -%}
+{%- set bad = 'FAIL' if post else 'WARN' -%}
+{%- set ign = ppv_service_ignore_re -%}
+{%- set snap_date = (snap.timestamp | default(''))[:19] -%}
+
+{#- ---------------------------------------------------------------- Baseline #}
+{%- if post and not has_snap -%}
+{{-   add(ns, 'Baseline', 'Pre-patch baseline', 'WARN', 'not found', 'snapshot from pre_patch_snapshot.yml',
+          'No baseline at ' ~ ppv_snapshot_dir ~ '\\snapshot.json - before/after comparisons skipped') -}}
+{%- elif has_snap -%}
+{%-   set age_h = (((st.epoch | int) - (snap.epoch | default(0) | int)) / 3600) | round(1) -%}
+{{-   add(ns, 'Baseline', 'Pre-patch baseline', 'WARN' if age_h > ppv_snapshot_max_age_hours else 'PASS',
+          snap.timestamp ~ ' (' ~ age_h ~ ' h ago)', '<= ' ~ ppv_snapshot_max_age_hours ~ ' h old') -}}
+{%- else -%}
+{{-   add(ns, 'Baseline', 'Pre-patch baseline', 'INFO', 'capturing', '', 'Baseline saved to ' ~ ppv_snapshot_dir ~ '\\snapshot.json') -}}
+{%- endif -%}
+
+{#- ------------------------------------------------------------------ Reboot #}
+{%- if 'reboot' in en -%}
+{{-   section_error(ns, 'Reboot & build', w.reboot) -}}
+{%-   set reasons = w.reboot.reasons | default([]) -%}
+{%-   set hard = reasons | select('in', ['CBS RebootPending', 'WindowsUpdate RebootRequired', 'ComputerRenamePending']) | list -%}
+{%-   if hard | length > 0 -%}
+{{-     add(ns, 'Reboot & build', 'No reboot pending', bad, 'reboot pending', 'none', reasons | join(', ')) -}}
+{%-   elif reasons | length > 0 -%}
+{{-     add(ns, 'Reboot & build', 'No reboot pending', 'WARN', 'file renames pending', 'none',
+            'PendingFileRenameOperations only (often AV / installers)') -}}
+{%-   else -%}
+{{-     add(ns, 'Reboot & build', 'No reboot pending', 'PASS', 'none', 'none') -}}
+{%-   endif -%}
+{%-   set boot = w.os.last_boot | default('?') -%}
+{%-   set up_h = (((w.os.now_epoch | default(0) | int) - (w.os.last_boot_epoch | default(0) | int)) / 3600) | round(1) -%}
+{%-   if has_snap -%}
+{%-     set rebooted = (st.boot_epoch | int) > (snap.epoch | int) -%}
+{{-     add(ns, 'Reboot & build', 'Rebooted since baseline',
+            'PASS' if rebooted else ('FAIL' if ppv_expect_reboot else 'INFO'),
+            ('yes - ' if rebooted else 'no - ') ~ 'last boot ' ~ boot ~ ' (up ' ~ up_h ~ ' h)',
+            'reboot after ' ~ snap.timestamp if ppv_expect_reboot else 'optional') -}}
+{{-     add(ns, 'Reboot & build', 'OS build change', 'INFO', (snap.build | default('?')) ~ ' -> ' ~ st.build, '',
+            'unchanged' if snap.build | default('') == st.build else 'build updated') -}}
+{%-   else -%}
+{{-     add(ns, 'Reboot & build', 'Last boot', 'INFO', boot ~ ' (up ' ~ up_h ~ ' h)', '', 'OS build ' ~ st.build) -}}
+{%-   endif -%}
+{%- endif -%}
+
+{#- ------------------------------------------------------------- Patch state #}
+{%- if 'patch_state' in en -%}
+{%-   set u = ppv_c_updates | default({}) -%}
+{%-   if u is skipped or not ppv_update_search -%}
+{{-     add(ns, 'Patch state', 'Outstanding updates', 'SKIP', 'search disabled') -}}
+{%-   elif u.failed | default(false) or u.found_update_count is not defined -%}
+{{-     add(ns, 'Patch state', 'Outstanding updates', 'WARN', 'search failed', '', (u.msg | default('') | string)[:300]) -}}
+{%-   else -%}
+{%-     set titles = u.updates | default({}) | dict2items | map(attribute='value.title') | list -%}
+{%-     set n = u.found_update_count | int -%}
+{%-     if not post -%}
+{{-       add(ns, 'Patch state', 'Outstanding updates (' ~ ppv_update_categories | join(', ') ~ ')', 'INFO',
+              n ~ ' to install', '', titles[:10] | join(' | ')) -}}
+{%-     else -%}
+{{-       add(ns, 'Patch state', 'Outstanding updates (' ~ ppv_update_categories | join(', ') ~ ')',
+              'PASS' if n == 0 else ('FAIL' if ppv_fail_on_pending_security else 'WARN'),
+              n, '0', titles[:10] | join(' | ')) -}}
+{%-     endif -%}
+{%-   endif -%}
+
+{%-   set hist = w.history if (w.history is sequence and w.history is not mapping and w.history is not string) else [] -%}
+{{-   section_error(ns, 'Patch state', w.history) -}}
+{%-   set hist_new = hist | selectattr('date', 'ge', snap_date) | list if has_snap else hist -%}
+{%-   set ok_new = hist_new | selectattr('result', 'in', ['Succeeded', 'SucceededWithErrors']) | list -%}
+{%-   set failed_new = hist_new | selectattr('result', 'in', ['Failed', 'Aborted']) | list -%}
+{%-   if has_snap -%}
+{{-     add(ns, 'Patch state', 'Updates installed since baseline', 'PASS' if ok_new else 'WARN',
+            ok_new | length ~ ' installed', '>= 1', ok_new | map(attribute='title') | list | join(' | ') | truncate(700)) -}}
+{%-   else -%}
+{{-     add(ns, 'Patch state', 'Updates installed (last ' ~ ppv_history_days ~ ' days)', 'INFO', ok_new | length,
+            '', ok_new | map(attribute='title') | list | join(' | ') | truncate(700)) -}}
+{%-   endif -%}
+{{-   add(ns, 'Patch state', 'Failed update installs' ~ (' since baseline' if has_snap else ' (last ' ~ ppv_history_days ~ ' days)'),
+          'PASS' if not failed_new else ('FAIL' if has_snap else 'WARN'), failed_new | length, '0',
+          failed_new | map(attribute='title') | zip(failed_new | map(attribute='hresult')) | map('join', ' ') | join(' | ') | truncate(700)) -}}
+{%-   set lcu = (w.hotfixes if (w.hotfixes is sequence and w.hotfixes is not mapping and w.hotfixes is not string) else [])
+              | selectattr('installed_on') | sort(attribute='installed_on', reverse=true) | list -%}
+{{-   add(ns, 'Patch state', 'Most recent hotfix', 'INFO',
+          (lcu[0].id ~ ' on ' ~ lcu[0].installed_on) if lcu else 'none', '',
+          lcu[:5] | map(attribute='id') | join(', ')) -}}
+{%- endif -%}
+
+{#- ---------------------------------------------------------------- Services #}
+{%- if 'services' in en -%}
+{{-   section_error(ns, 'Services', w.services) -}}
+{%-   set states = w.services.states | default({}) -%}
+{%-   for s in ppv_required_services -%}
+{%-     set state = states[s] if s in states else 'not installed' -%}
+{%-     if state == 'Running' -%}
+{{-       add(ns, 'Services', 'Required: ' ~ s, 'PASS', state, 'Running') -}}
+{%-     elif has_snap and s not in snap.running_services | default([]) -%}
+{{-       add(ns, 'Services', 'Required: ' ~ s, 'WARN', state, 'Running', 'Not running before patching either (pre-existing)') -}}
+{%-     else -%}
+{{-       add(ns, 'Services', 'Required: ' ~ s, bad, state, 'Running') -}}
+{%-     endif -%}
+{%-   endfor -%}
+{%-   set auto_new = st.auto_stopped | reject('in', snap.auto_stopped | default([])) | list if has_snap else st.auto_stopped -%}
+{%-   if st.auto_stopped | length == 0 -%}
+{{-     add(ns, 'Services', 'Automatic services running', 'PASS', 'all running', 'all running', 'trigger-start and ignored services excluded') -}}
+{%-   elif has_snap and auto_new | length == 0 -%}
+{{-     add(ns, 'Services', 'Automatic services running', 'WARN', st.auto_stopped | length ~ ' stopped (all pre-existing)', 'all running', st.auto_stopped | join(', ')) -}}
+{%-   else -%}
+{{-     add(ns, 'Services', 'Automatic services running', bad,
+            st.auto_stopped | length ~ ' stopped' ~ (' (' ~ auto_new | length ~ ' new since baseline)' if has_snap else ''),
+            'all running', st.auto_stopped | join(', ')) -}}
+{%-   endif -%}
+{%-   if has_snap -%}
+{%-     set missing = (snap.running_services | default([])) | reject('in', st.running_services) | reject('match', ign) | list -%}
+{%-     if missing | length == 0 -%}
+{{-       add(ns, 'Services', 'Services running before patching', 'PASS',
+              'all ' ~ (snap.running_services | default([]) | length) ~ ' still running', 'no regressions') -}}
+{%-     else -%}
+{%-       for mname in missing -%}
+{{-         add(ns, 'Services', 'Was running: ' ~ mname, 'FAIL', states[mname] if mname in states else 'not present',
+                'Running', 'Running in baseline, not running after patching') -}}
+{%-       endfor -%}
+{%-     endif -%}
+{%-   endif -%}
+{%- endif -%}
+
+{#- -------------------------------------------------------------------- Disk #}
+{%- if 'disk' in en -%}
+{{-   section_error(ns, 'Disk', w.disks) -}}
+{%-   for d in (w.disks if (w.disks is sequence and w.disks is not mapping and w.disks is not string) else []) if (d.size | float) > 0 -%}
+{%-     set pct = (100 - ((d.free | float) / (d.size | float) * 100)) | round(1) -%}
+{%-     set free_gb = ((d.free | float) / 1073741824) | round(1) -%}
+{%-     set status = 'FAIL' if pct >= ppv_disk_fail_pct else ('WARN' if pct >= ppv_disk_warn_pct else 'PASS') -%}
+{%-     if d.drive == 'C:' and free_gb < ppv_system_drive_min_free_gb -%}
+{%-       set status = 'WARN' if post and status == 'PASS' else ('FAIL' if not post else status) -%}
+{%-     endif -%}
+{{-     add(ns, 'Disk', 'Disk usage ' ~ d.drive, status, pct ~ '% used (' ~ free_gb ~ ' GiB free)',
+            '< ' ~ ppv_disk_warn_pct ~ '%' ~ (' and >= ' ~ ppv_system_drive_min_free_gb ~ ' GiB free' if d.drive == 'C:' else ''),
+            (d.label ~ ' ' ~ d.fs) | trim) -}}
+{%-   endfor -%}
+{%- endif -%}
+
+{#- --------------------------------------------------------------- Resources #}
+{%- if 'resources' in en -%}
+{%-   set r = w.resources | default({}) -%}
+{%-   if r.mem_total_mb | default(0) | int > 0 -%}
+{%-     set avail = ((r.mem_free_mb | float) / (r.mem_total_mb | float) * 100) | round(1) -%}
+{{-     add(ns, 'Resources', 'Available memory', 'PASS' if avail >= ppv_mem_min_avail_pct else 'WARN',
+            avail ~ '% (' ~ r.mem_free_mb ~ ' / ' ~ r.mem_total_mb ~ ' MiB)', '>= ' ~ ppv_mem_min_avail_pct ~ '%') -}}
+{%-   endif -%}
+{{-   add(ns, 'Resources', 'CPU load', 'PASS' if (r.cpu_pct | default(0) | int) < ppv_cpu_warn_pct else 'WARN',
+          (r.cpu_pct | default('?')) ~ '% on ' ~ w.os.logical_cpus | default('?') ~ ' vCPU', '< ' ~ ppv_cpu_warn_pct ~ '%') -}}
+{%- endif -%}
+
+{#- ----------------------------------------------------------------- Network #}
+{%- if 'network' in en -%}
+{%-   set n = w.network | default({}) -%}
+{{-   section_error(ns, 'Network', n) -}}
+{%-   if not n.gateway | default('') -%}
+{{-     add(ns, 'Network', 'Default gateway', bad, 'no default route', 'default route present') -}}
+{%-   elif ppv_check_gateway_ping -%}
+{{-     add(ns, 'Network', 'Default gateway reachable', 'PASS' if n.gateway_ping else 'WARN',
+            n.gateway ~ (' replies' if n.gateway_ping else ' no ICMP reply'), 'ICMP reply',
+            '' if n.gateway_ping else 'Some clouds/firewalls drop ICMP to the gateway') -}}
+{%-   endif -%}
+{{-   add(ns, 'Network', 'DNS resolution', 'PASS' if n.dns_resolved | default('') else bad,
+          (n.dns_name | default(ppv_dns_test_name)) ~ ' -> ' ~ (n.dns_resolved | default('', true) or 'unresolved'),
+          'resolves', n.dns_servers | default([]) | join(', ')) -}}
+{{-   add(ns, 'Network', 'Primary interface', 'INFO', (n.interface | default('?')) ~ ' ' ~ (n.address | default('?'))) -}}
+{%-   if w.os.part_of_domain | default(false) -%}
+{{-     add(ns, 'Network', 'Domain secure channel (' ~ w.os.domain ~ ')', 'PASS' if n.secure_channel else bad,
+            'healthy' if n.secure_channel else 'broken', 'healthy', '' if n.secure_channel else 'Test-ComputerSecureChannel failed - domain trust issue') -}}
+{%-   endif -%}
+{%-   if has_snap -%}
+{%-     set lost = (snap.listening_ports | default([])) | reject('in', st.listening_ports) | list -%}
+{{-     add(ns, 'Network', 'Listening TCP ports vs baseline', 'PASS' if lost | length == 0 else 'FAIL',
+            ('all ' ~ snap.listening_ports | length ~ ' still listening') if not lost else 'not listening: ' ~ lost | join(', '),
+            'no regressions', 'now: ' ~ st.listening_ports | join(', ')) -}}
+{%-   else -%}
+{{-     add(ns, 'Network', 'Listening TCP ports', 'INFO', st.listening_ports | length ~ ' ports', '', st.listening_ports | join(', ')) -}}
+{%-   endif -%}
+{%-   for uc in ppv_c_urls.results | default([]) if uc is not skipped -%}
+{%-     set ok = (uc.status_code | default(-1)) in ([uc.item.status_code | default(200)] | flatten) -%}
+{{-     add(ns, 'Network', 'URL: ' ~ (uc.item.name | default(uc.item.url)), 'PASS' if ok else bad,
+            ('HTTP ' ~ uc.status_code) if (uc.status_code | default(-1)) > 0 else 'no response',
+            'HTTP ' ~ ([uc.item.status_code | default(200)] | flatten | join('/')),
+            uc.item.url ~ ('' if ok else ' - ' ~ (uc.msg | default(''))[:200])) -}}
+{%-   endfor -%}
+{%- endif -%}
+
+{#- -------------------------------------------------------------------- Time #}
+{%- if 'time' in en -%}
+{%-   set t = w.time | default({}) -%}
+{{-   section_error(ns, 'Time', t) -}}
+{{-   add(ns, 'Time', 'W32Time service', 'PASS' if t.service | default('') == 'Running' else 'WARN', t.service | default('unknown', true), 'Running') -}}
+{%-   set src = t.source | default('') -%}
+{%-   set local_src = src == '' or 'Local CMOS Clock' in src or 'Free-running' in src -%}
+{{-   add(ns, 'Time', 'Time source', 'WARN' if local_src else 'PASS', src or 'unknown', 'NTP / domain hierarchy') -}}
+{%-   if (t.sync_epoch | default(0) | int) > 0 -%}
+{%-     set age = (((w.os.now_epoch | int) - (t.sync_epoch | int)) / 3600) | round(1) -%}
+{{-     add(ns, 'Time', 'Last successful sync', 'PASS' if age <= ppv_time_max_sync_age_hours else 'WARN',
+            t.last_sync ~ ' (' ~ age ~ ' h ago)', '<= ' ~ ppv_time_max_sync_age_hours ~ ' h') -}}
+{%-   endif -%}
+{%- endif -%}
+
+{#- ---------------------------------------------------------------- Security #}
+{%- if 'security' in en -%}
+{%-   set d = w.defender | default({}) -%}
+{%-   if not d.present | default(false) -%}
+{{-     add(ns, 'Security', 'Microsoft Defender', 'INFO', 'not present', '', 'Get-MpComputerStatus unavailable (3rd-party AV?)') -}}
+{%-   else -%}
+{%-     if has_snap and snap.defender_rtp | default(false) and not d.rtp_enabled -%}
+{{-       add(ns, 'Security', 'Defender real-time protection', 'FAIL', 'disabled', 'enabled', 'Was enabled before patching') -}}
+{%-     else -%}
+{{-       add(ns, 'Security', 'Defender real-time protection', 'PASS' if d.rtp_enabled and d.am_enabled else 'WARN',
+              'enabled' if d.rtp_enabled else 'disabled', 'enabled') -}}
+{%-     endif -%}
+{{-     add(ns, 'Security', 'Defender signature age', 'PASS' if (d.sig_age | int) <= ppv_defender_sig_max_age_days else 'WARN',
+            d.sig_age ~ ' day(s)', '<= ' ~ ppv_defender_sig_max_age_days, 'version ' ~ d.sig_version | default('')) -}}
+{%-   endif -%}
+{%-   set fw = w.firewall if w.firewall is mapping and w.firewall.error is not defined else {} -%}
+{%-   for prof, enabled in fw.items() -%}
+{%-     set was = (snap.firewall | default({})).get(prof) if has_snap else none -%}
+{%-     if was and not enabled -%}
+{{-       add(ns, 'Security', 'Firewall profile ' ~ prof, 'FAIL', 'disabled', 'enabled', 'Was enabled before patching') -}}
+{%-     else -%}
+{{-       add(ns, 'Security', 'Firewall profile ' ~ prof, 'PASS' if enabled else 'WARN', 'enabled' if enabled else 'disabled', 'enabled') -}}
+{%-     endif -%}
+{%-   endfor -%}
+{%- endif -%}
+
+{#- --------------------------------------------------------------- Event log #}
+{%- if 'eventlog' in en -%}
+{%-   set e = w.events | default({}) -%}
+{{-   section_error(ns, 'Event logs', e) -}}
+{{-   add(ns, 'Event logs', 'System critical/error events (since boot)', 'PASS' if (e.system_errors | default(0) | int) < ppv_eventlog_err_warn else 'WARN',
+          e.system_errors | default(0), '< ' ~ ppv_eventlog_err_warn, e.system_samples | default([]) | join(' | ') | truncate(900)) -}}
+{{-   add(ns, 'Event logs', 'Application critical/error events (since boot)', 'PASS' if (e.app_errors | default(0) | int) < ppv_eventlog_err_warn else 'WARN',
+          e.app_errors | default(0), '< ' ~ ppv_eventlog_err_warn, e.app_samples | default([]) | join(' | ') | truncate(900)) -}}
+{{-   add(ns, 'Event logs', 'Bugcheck / blue screen (event 1001)', 'PASS' if (e.bugcheck | default(0) | int) == 0 else bad,
+          e.bugcheck | default(0), '0', e.bugcheck_samples | default([]) | join(' | ')) -}}
+{{-   add(ns, 'Event logs', 'Unexpected shutdown (event 6008)', 'PASS' if (e.unexpected_shutdown | default(0) | int) == 0 else 'WARN',
+          e.unexpected_shutdown | default(0), '0') -}}
+{%-   set wuf = e.wu_failures | default([]) -%}
+{%-   set wuf_new = wuf | selectattr('date', 'ge', snap_date) | list if has_snap else wuf -%}
+{{-   add(ns, 'Event logs', 'Windows Update install failures (event 20)', 'PASS' if not wuf_new else 'WARN',
+          wuf_new | length, '0', wuf_new | map(attribute='message') | join(' | ') | truncate(700)) -}}
+{%- endif -%}
+
+{#- -------------------------------------------------------------------- Apps #}
+{%- if 'apps' in en -%}
+{%-   set iis = (w.apps | default({})).iis | default(none) -%}
+{%-   if iis -%}
+{%-     for s in iis.sites | default([]) -%}
+{%-       set was = (snap.iis_sites | default({})).get(s.name) if has_snap else none -%}
+{%-       if s.state == 'Started' -%}
+{{-         add(ns, 'Applications', 'IIS site: ' ~ s.name, 'PASS', s.state, 'Started') -}}
+{%-       elif was == 'Started' -%}
+{{-         add(ns, 'Applications', 'IIS site: ' ~ s.name, 'FAIL', s.state, 'Started', 'Started before patching') -}}
+{%-       else -%}
+{{-         add(ns, 'Applications', 'IIS site: ' ~ s.name, 'WARN', s.state, 'Started', 'Not started before patching either' if has_snap else '') -}}
+{%-       endif -%}
+{%-     endfor -%}
+{%-     set pools_down = iis.pools | default([]) | rejectattr('state', 'eq', 'Started') | map(attribute='name') | list -%}
+{%-     set pools_regressed = pools_down | select('in', (snap.iis_pools | default({})) | dict2items | selectattr('value', 'eq', 'Started') | map(attribute='key') | list) | list if has_snap else [] -%}
+{{-     add(ns, 'Applications', 'IIS application pools', 'PASS' if not pools_down else ('FAIL' if pools_regressed else 'WARN'),
+            (iis.pools | default([]) | length - pools_down | length) ~ '/' ~ (iis.pools | default([]) | length) ~ ' started', 'all started',
+            pools_down | join(', ')) -}}
+{%-   endif -%}
+{%-   for s in (w.apps | default({})).sql | default([]) if s.start != 'Disabled' -%}
+{{-     add(ns, 'Applications', 'SQL service: ' ~ s.name, 'PASS' if s.state == 'Running' else (bad if s.start == 'Automatic' else 'INFO'),
+            s.state, 'Running', 'start type ' ~ s.start) -}}
+{%-   endfor -%}
+{%- endif -%}
+
+{#- ------------------------------------------------------------------ Custom #}
+{%- if 'custom' in en -%}
+{%-   for c in ppv_c_custom.results | default([]) if c is not skipped -%}
+{%-     set rc_ok = (c.rc | default(-1)) == (c.item.expected_rc | default(0)) -%}
+{%-     set out_ok = c.item.expected_stdout is not defined or (c.stdout | default('') is search(c.item.expected_stdout)) -%}
+{{-     add(ns, 'Custom', c.item.name, 'PASS' if rc_ok and out_ok else (c.item.severity | default('FAIL') if post else 'WARN'),
+            'rc=' ~ c.rc | default('?') ~ ' ' ~ (c.stdout | default('') | trim | truncate(120)),
+            'rc=' ~ c.item.expected_rc | default(0) ~ (' /' ~ c.item.expected_stdout ~ '/' if c.item.expected_stdout is defined else ''),
+            (c.stderr | default('') | trim | truncate(300))) -}}
+{%-   endfor -%}
+{%- endif -%}
+
+{#- --------------------------------------------------------------------- CVE #}
+{%- for c in ppv_cve_results | default([]) -%}
+{%-   set s = c.status -%}
+{%-   if post -%}
+{%-     set rs = {'REMEDIATED': 'PASS', 'NOT_AFFECTED': 'PASS', 'VULNERABLE': 'FAIL', 'PENDING_REBOOT': 'FAIL'}.get(s, 'WARN') -%}
+{%-   else -%}
+{%-     set no_offer = s == 'VULNERABLE' and 'not offered' in c.reason | default('') -%}
+{%-     set rs = 'WARN' if (no_offer or s in ['UNVERIFIED']) else 'INFO' -%}
+{%-   endif -%}
+{{-   add(ns, 'CVE remediation', c.id ~ ((' - ' ~ c.title) if c.title | default('') else ''), rs, s,
+          'REMEDIATED / NOT_AFFECTED', c.reason | default('')) -}}
+{%- endfor -%}
+{{ {"results": ns.r} | to_json }}

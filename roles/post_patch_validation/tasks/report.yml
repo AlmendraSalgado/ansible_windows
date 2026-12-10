@@ -1,0 +1,44 @@
+---
+# Runs once on the controller/EE and renders a fleet report from every host's
+# ppv_host_report. Hosts that failed before producing a record are listed as
+# UNREACHABLE/ERROR.
+- name: Report | Render and publish
+  delegate_to: localhost
+  run_once: true
+  become: false
+  block:
+    - name: Report | Resolve report paths
+      ansible.builtin.set_fact:
+        ppv_report_stamp: "{{ now(utc=true).strftime('%Y%m%dT%H%M%SZ') }}"
+        ppv_report_records: "{{ (lookup('ansible.builtin.template', 'report_records.json.j2', convert_data=false) | from_json).hosts }}"
+
+    - name: Report | Set report file names
+      ansible.builtin.set_fact:
+        ppv_report_base: "{{ ppv_report_dir }}/{{ ppv_report_platform }}_{{ ppv_phase }}_patch_report_{{ ppv_report_stamp }}"
+
+    - name: Report | Ensure report directory exists
+      ansible.builtin.file:
+        path: "{{ ppv_report_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Report | Write HTML report
+      ansible.builtin.template:
+        src: report.html.j2
+        dest: "{{ ppv_report_base }}.html"
+        mode: "0644"
+
+    - name: Report | Write JSON report
+      ansible.builtin.copy:
+        dest: "{{ ppv_report_base }}.json"
+        content: >-
+          {{ {
+               'title': ppv_report_title, 'phase': ppv_phase, 'generated': ppv_report_stamp,
+               'change_id': ppv_change_id, 'cves': ppv_cve_list,
+               'hosts': ppv_report_records
+             } | to_nice_json }}
+        mode: "0644"
+
+    - name: Report | Console summary
+      ansible.builtin.debug:
+        msg: "{{ lookup('ansible.builtin.template', 'summary.txt.j2').splitlines() }}"

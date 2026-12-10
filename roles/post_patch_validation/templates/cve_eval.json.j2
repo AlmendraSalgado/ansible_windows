@@ -1,0 +1,141 @@
+{#- ===========================================================================
+    Per-host CVE evaluation for Windows -> {"cves": [...]}
+    Status: REMEDIATED | PENDING_REBOOT | VULNERABLE | NOT_FOUND | NOT_AFFECTED | UNVERIFIED
+    =========================================================================== -#}
+{%- set os = ppv_win.os -%}
+{%- set build = os.build | int -%}
+{%- set ubr = os.ubr | int -%}
+{%- set hf = ppv_win.hotfixes if (ppv_win.hotfixes is sequence and ppv_win.hotfixes is not mapping and ppv_win.hotfixes is not string) else [] -%}
+{%- set hist = ppv_win.history if (ppv_win.history is sequence and ppv_win.history is not mapping and ppv_win.history is not string) else [] -%}
+{%- set hf_kbs = hf | map(attribute='id') | map('regex_replace', '[^0-9]', '') | list -%}
+{%- set hist_ok_kbs = hist | selectattr('result', 'in', ['Succeeded', 'SucceededWithErrors']) | map(attribute='kb') | map('regex_replace', '[^0-9]', '') | select | list -%}
+{%- set upd = ppv_c_updates | default({}) -%}
+{%- set upd_ok = upd is not skipped and not (upd.failed | default(false)) and upd.updates is defined -%}
+{%- set pending = upd.updates | default({}) | dict2items | map(attribute='value') | list if upd_ok else [] -%}
+{%- set reboot_pending = (ppv_win.reboot.reasons | default([])) | select('in', ['CBS RebootPending', 'WindowsUpdate RebootRequired']) | list | length > 0 -%}
+
+{#- manual CVE -> KB mapping: "CVE-2024-38063:KB5041160,KB5041578" and/or ppv_cve_kbs dict -#}
+{%- set manual = namespace(map={}) -%}
+{%- for pair in ppv_cves | string | upper | regex_findall('(CVE-[0-9]{4}-[0-9]{4,})\\s*:\\s*((?:KB[0-9]{6,8}[\\s,;/]*)+)') -%}
+{%-   set manual.map = manual.map | combine({pair[0]: pair[1] | regex_findall('[0-9]{6,8}')}) -%}
+{%- endfor -%}
+{%- for k, v in (ppv_cve_kbs | default({})).items() -%}
+{%-   set manual.map = manual.map | combine({k | upper: ([v] | flatten | map('string') | map('regex_replace', '[^0-9]', '') | list) + manual.map.get(k | upper, [])}) -%}
+{%- endfor -%}
+
+{%- set ns = namespace(out=[]) -%}
+{%- for cve in ppv_cve_list -%}
+{%-   set pr = (ppv_msrc_products.results | default([]) | selectattr('item', 'defined') | selectattr('item', 'eq', cve) | list | first) | default({}, true) -%}
+{%-   set vr = (ppv_msrc_vulns.results | default([]) | selectattr('item', 'defined') | selectattr('item', 'eq', cve) | list | first) | default({}, true) -%}
+{%-   set p_ok = (pr.status | default(0)) == 200 and (pr.json | default(none)) is mapping -%}
+{%-   set entries = pr.json.value | default([]) if p_ok else [] -%}
+{%-   set v = ((vr.json.value | default([])) | first | default({}, true)) if (vr.status | default(0)) == 200 and (vr.json | default(none)) is mapping else {} -%}
+
+{#-   entries for this host's OS build -#}
+{%-   set m = namespace(products=[], kbs=[], ubrs=[], fixes=[], refs=[], sev='', cvss='', vector='', impact='') -%}
+{%-   for e in entries -%}
+{%-     set bpv = (e.baseProductVersion | default('')).split('.') -%}
+{%-     set kb_builds = (e.kbArticles | default([])) | map(attribute='fixedBuildNumber') | map('default', '') | map('string') | list -%}
+{%-     set match = (bpv | length >= 3 and bpv[2] == build | string)
+                    or (kb_builds | select('match', '^10\\.0\\.' ~ build ~ '\\.') | list | length > 0) -%}
+{%-     if match -%}
+{%-       set m.products = m.products + [e.product | default('')] -%}
+{%-       set m.sev = m.sev or e.severity | default('') -%}
+{%-       set m.cvss = m.cvss or e.baseScore | default('') -%}
+{%-       set m.vector = m.vector or e.vectorString | default('') -%}
+{%-       set m.impact = m.impact or e.impact | default('') -%}
+{%-       for kb in e.kbArticles | default([]) -%}
+{%-         set fb = (kb.fixedBuildNumber | default('') | string).split('.') -%}
+{%-         set name = kb.articleName | default('') | string -%}
+{%-         if name is match('^[0-9]{6,8}$') -%}
+{%-           set m.kbs = m.kbs + [name] -%}
+{%-           set m.refs = m.refs + ['KB' ~ name ~ '|' ~ (kb.articleUrl | default('https://support.microsoft.com/help/' ~ name))] -%}
+{%-         endif -%}
+{%-         if fb | length == 4 and fb[2] == build | string and 'hotpatch' not in (kb.downloadName | default('') | lower) -%}
+{%-           set m.ubrs = m.ubrs + [fb[3] | int] -%}
+{%-           set m.fixes = m.fixes + [fb | join('.') ~ ' (KB' ~ name ~ ')'] -%}
+{%-         endif -%}
+{%-       endfor -%}
+{%-     endif -%}
+{%-   endfor -%}
+
+{%-   set kbs = (m.kbs + manual.map.get(cve, [])) | unique | list -%}
+{%-   set fixed_ubr = (m.ubrs | min) if m.ubrs else none -%}
+{%-   set fixed_build = ('10.0.' ~ build ~ '.' ~ fixed_ubr) if fixed_ubr is not none else '' -%}
+{%-   set inst_hf = kbs | select('in', hf_kbs) | list -%}
+{%-   set inst_hist = kbs | select('in', hist_ok_kbs) | list -%}
+{%-   set installed = (inst_hf + inst_hist) | unique | list -%}
+{%-   set pend = namespace(kbs=[], titles=[]) -%}
+{%-   for u in pending -%}
+{%-     set ukb = [u.kb | default([])] | flatten | map('string') | map('regex_replace', '[^0-9]', '') | list -%}
+{%-     if ukb | select('in', kbs) | list | length > 0 -%}
+{%-       set pend.kbs = pend.kbs + ukb -%}
+{%-       set pend.titles = pend.titles + [u.title | default('')] -%}
+{%-     endif -%}
+{%-   endfor -%}
+
+{#-   evidence -#}
+{%-   set ev = namespace(l=['OS build ' ~ os.full_build ~ ' (' ~ os.caption ~ ')']) -%}
+{%-   if fixed_build -%}{%- set ev.l = ev.l + ['MSRC fixed build for this OS: ' ~ m.fixes | unique | join(', ')] -%}{%- endif -%}
+{%-   if m.products -%}{%- set ev.l = ev.l + ['MSRC products matched: ' ~ m.products | unique | join('; ')] -%}{%- endif -%}
+{%-   for k in inst_hf -%}{%- set ev.l = ev.l + ['KB' ~ k ~ ' installed (Get-HotFix)'] -%}{%- endfor -%}
+{%-   for k in inst_hist | reject('in', inst_hf) -%}{%- set ev.l = ev.l + ['KB' ~ k ~ ' installed (Windows Update history)'] -%}{%- endfor -%}
+{%-   for t in pend.titles -%}{%- set ev.l = ev.l + ['Pending in Windows Update: ' ~ t] -%}{%- endfor -%}
+{%-   if manual.map.get(cve) -%}{%- set ev.l = ev.l + ['Manual KB mapping: KB' ~ manual.map[cve] | join(', KB')] -%}{%- endif -%}
+{%-   if reboot_pending -%}{%- set ev.l = ev.l + ['Reboot pending: ' ~ ppv_win.reboot.reasons | join(', ')] -%}{%- endif -%}
+
+{#-   status -#}
+{%-   if fixed_ubr is not none and ubr >= fixed_ubr -%}
+{%-     set status = 'REMEDIATED' -%}
+{%-     set reason = 'OS build ' ~ os.full_build ~ ' >= fixed ' ~ fixed_build -%}
+{%-   elif fixed_ubr is not none and installed and reboot_pending -%}
+{%-     set status = 'PENDING_REBOOT' -%}
+{%-     set reason = 'KB' ~ installed | join(', KB') ~ ' installed, reboot pending (build ' ~ os.full_build ~ ' < ' ~ fixed_build ~ ')' -%}
+{%-   elif fixed_ubr is not none -%}
+{%-     set status = 'VULNERABLE' -%}
+{%-     set reason = 'OS build ' ~ os.full_build ~ ' < fixed ' ~ fixed_build ~
+                     (' - update offered: KB' ~ pend.kbs | unique | join(', KB') if pend.kbs else ' - fix KB not offered by Windows Update/WSUS') -%}
+{%-   elif installed -%}
+{%-     set status = 'PENDING_REBOOT' if reboot_pending and not hf_kbs | select('in', installed) | list else 'REMEDIATED' -%}
+{%-     set reason = 'KB' ~ installed | join(', KB') ~ ' installed' -%}
+{%-   elif pend.kbs -%}
+{%-     set status = 'VULNERABLE' -%}
+{%-     set reason = 'Fix offered but not installed: KB' ~ pend.kbs | unique | join(', KB') -%}
+{%-   elif kbs -%}
+{%-     set status = 'NOT_FOUND' -%}
+{%-     set reason = 'KB' ~ kbs | join(', KB') ~ ' not installed or offered - may be superseded by a newer cumulative update or not applicable' -%}
+{%-   elif p_ok and entries | length > 0 -%}
+{%-     set status = 'NOT_AFFECTED' -%}
+{%-     set reason = 'OS build ' ~ build ~ ' not listed by MSRC (affects: ' ~ (entries | map(attribute='productFamily') | map('default', '') | unique | join(', ')) ~ ')' -%}
+{%-   else -%}
+{%-     set status = 'UNVERIFIED' -%}
+{%-     set reason = 'No MSRC data and no KB mapping supplied (use "CVE-XXXX-YYYY:KBnnnnnnn")' -%}
+{%-   endif -%}
+
+{%-   set ns.out = ns.out + [{
+        'id': cve,
+        'api_ok': p_ok,
+        'title': v.cveTitle | default(''),
+        'severity': m.sev or v.severity | default(''),
+        'cvss': m.cvss or v.baseScore | default(''),
+        'cvss_vector': m.vector or v.vectorString | default(''),
+        'public_date': (v.releaseDate | default(''))[:10],
+        'impact': m.impact or v.impact | default(''),
+        'exploited': (v.exploited | default('')) ~ ((' / ' ~ v.latestSoftwareRelease) if v.latestSoftwareRelease | default('') else ''),
+        'details': ('Component: ' ~ v.tag ~ '. ' if v.tag | default('') else '') ~
+                   ('Publicly disclosed: ' ~ v.publiclyDisclosed ~ '. ' if v.publiclyDisclosed | default('') else '') ~
+                   ('Customer action required. ' if (v.customerActionRequired | default('') | string | lower) == 'true' else ''),
+        'statement': '',
+        'mitigation': '',
+        'product': m.products | unique | first | default(os.caption),
+        'url': 'https://msrc.microsoft.com/update-guide/vulnerability/' ~ cve,
+        'refs': m.refs | unique | list,
+        'fixes': m.fixes | unique | list,
+        'kbs': kbs,
+        'fixed_build': fixed_build,
+        'status': status,
+        'reason': reason,
+        'evidence': ev.l
+      }] -%}
+{%- endfor -%}
+{{ {'cves': ns.out} | to_json }}

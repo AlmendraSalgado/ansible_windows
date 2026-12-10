@@ -1,0 +1,16 @@
+---
+- name: Snapshot | Check for pre-patch baseline
+  ansible.windows.win_stat:
+    path: "{{ ppv_snapshot_dir }}\\snapshot.json"
+  register: ppv_snapshot_stat
+
+- name: Snapshot | Read pre-patch baseline
+  ansible.builtin.slurp:
+    src: "{{ ppv_snapshot_dir }}\\snapshot.json"
+  register: ppv_snapshot_raw
+  when: ppv_snapshot_stat.stat.exists
+
+- name: Snapshot | Parse pre-patch baseline
+  ansible.builtin.set_fact:
+    ppv_snapshot: "{{ ppv_snapshot_raw.content | b64decode | from_json }}"
+  when: ppv_snapshot_stat.stat.exists

@@ -1,0 +1,23 @@
+---
+# Pre-patch baseline + readiness checks for Windows hosts.
+# Run BEFORE the patch job. Saves a snapshot on each host
+# (C:\ProgramData\Ansible\PostPatchValidation\snapshot.json) that
+# post_patch_validation.yml compares against, and renders a
+# "pre-patch baseline" HTML/JSON report showing CVE exposure.
+#
+# Extra vars (all optional, see roles/post_patch_validation/defaults/main.yml):
+#   target_hosts:  inventory pattern (default: windows)
+#   ppv_cves:      "CVE-2024-38063, CVE-2024-30078"  (optionally "CVE-...:KB5041160")
+#   ppv_change_id: CHG0012345
+#
+# Example:
+#   ansible-playbook playbooks/pre_patch_snapshot.yml -u Administrator -k \
+#     -e 'ppv_cves="CVE-2024-38063"' -e ppv_change_id=CHG0012345
+- name: Pre-patch baseline (Windows)
+  hosts: "{{ target_hosts | default('windows') }}"
+  gather_facts: false
+
+  roles:
+    - role: ../roles/post_patch_validation
+      vars:
+        ppv_phase: pre

@@ -1,0 +1,89 @@
+---
+# Demo: query / add / remove local Administrators group members.
+# Extra vars:
+#   admin_action: query | add | remove
+#   admin_users:  list of local or DOMAIN\user accounts
+#
+# Examples:
+#   ansible-playbook playbooks/manage_local_admins.yml -e "admin_action=query"
+#   ansible-playbook playbooks/manage_local_admins.yml -e '{"admin_action":"add","admin_users":["demoadmin"]}'
+#   ansible-playbook playbooks/manage_local_admins.yml -e '{"admin_action":"remove","admin_users":["demoadmin"]}'
+- name: Manage local Administrators
+  hosts: windows
+  gather_facts: false
+  vars:
+    admin_action: query
+    admin_group: Administrators
+    admin_users: []
+    # Optional: create a local user before adding to Administrators
+    # create_local_user: false
+    # local_user_password: ChangeMe123!
+
+  tasks:
+    - name: Validate admin_action
+      ansible.builtin.assert:
+        that:
+          - admin_action in ['query', 'add', 'remove']
+        fail_msg: "admin_action must be query, add, or remove (got '{{ admin_action }}')"
+
+    - name: Require admin_users for add/remove
+      ansible.builtin.assert:
+        that:
+          - admin_users | length > 0
+        fail_msg: "Set admin_users when admin_action is add or remove"
+      when: admin_action in ['add', 'remove']
+
+    - name: Query local Administrators group members
+      ansible.windows.win_shell: |
+        Get-LocalGroupMember -Group '{{ admin_group }}' |
+          Select-Object -ExpandProperty Name
+      register: admin_members
+      changed_when: false
+      when: admin_action == 'query'
+
+    - name: Show local Administrators
+      ansible.builtin.debug:
+        msg: "{{ admin_members.stdout_lines | default([]) }}"
+      when: admin_action == 'query'
+
+    - name: Create local user if requested (demo helper)
+      ansible.windows.win_user:
+        name: "{{ item }}"
+        password: "{{ local_user_password }}"
+        state: present
+        groups: Users
+        password_never_expires: true
+        user_cannot_change_password: false
+      loop: "{{ admin_users }}"
+      when:
+        - admin_action == 'add'
+        - create_local_user | default(false) | bool
+        - local_user_password is defined
+        - "'\\' not in item"
+
+    - name: Add users to local Administrators
+      ansible.windows.win_group_membership:
+        name: "{{ admin_group }}"
+        members: "{{ admin_users }}"
+        state: present
+      when: admin_action == 'add'
+
+    - name: Remove users from local Administrators
+      ansible.windows.win_group_membership:
+        name: "{{ admin_group }}"
+        members: "{{ admin_users }}"
+        state: absent
+      when: admin_action == 'remove'
+
+    - name: Re-query Administrators after change
+      ansible.windows.win_shell: |
+        Get-LocalGroupMember -Group '{{ admin_group }}' |
+          Select-Object -ExpandProperty Name
+      register: admin_members_after
+      changed_when: false
+      when: admin_action in ['add', 'remove']
+
+    - name: Show Administrators after change
+      ansible.builtin.debug:
+        msg: "{{ admin_members_after.stdout_lines | default([]) }}"
+      when: admin_action in ['add', 'remove']

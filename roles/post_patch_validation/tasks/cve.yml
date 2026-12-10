@@ -1,0 +1,38 @@
+---
+# CVE verification
+#  1. Controller/EE queries the Microsoft Security Update Guide API once per CVE:
+#     title/severity/CVSS/exploitation + per-product KB and fixed OS build.
+#  2. templates/cve_eval.json.j2 evaluates each host:
+#       OS build (CurrentBuild.UBR) >= MSRC fixed build      -> REMEDIATED
+#       fixed KB installed but UBR not yet updated + reboot   -> PENDING_REBOOT
+#       KB offered by Windows Update / build below fixed      -> VULNERABLE
+#     Falls back to KB evidence (Get-HotFix, WU history, manual CVE:KB map).
+- name: CVE | MSRC affected products (KB + fixed build)
+  ansible.builtin.uri:
+    url: "{{ ppv_msrc_api_url }}/affectedProduct?%24filter=cveNumber%20eq%20%27{{ item }}%27"
+    validate_certs: "{{ ppv_cve_api_validate_certs }}"
+    timeout: 30
+  register: ppv_msrc_products
+  loop: "{{ ppv_cve_list }}"
+  delegate_to: localhost
+  run_once: true
+  become: false
+  failed_when: false
+  when: ppv_cve_api_lookup | bool
+
+- name: CVE | MSRC vulnerability details
+  ansible.builtin.uri:
+    url: "{{ ppv_msrc_api_url }}/vulnerability?%24filter=cveNumber%20eq%20%27{{ item }}%27"
+    validate_certs: "{{ ppv_cve_api_validate_certs }}"
+    timeout: 30
+  register: ppv_msrc_vulns
+  loop: "{{ ppv_cve_list }}"
+  delegate_to: localhost
+  run_once: true
+  become: false
+  failed_when: false
+  when: ppv_cve_api_lookup | bool
+
+- name: CVE | Evaluate CVE status for this host
+  ansible.builtin.set_fact:
+    ppv_cve_results: "{{ (lookup('ansible.builtin.template', 'cve_eval.json.j2', convert_data=false) | from_json).cves }}"

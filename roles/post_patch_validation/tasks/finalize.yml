@@ -1,0 +1,76 @@
+---
+- name: Finalize | Compute overall status
+  ansible.builtin.set_fact:
+    ppv_counts:
+      PASS: "{{ ppv_results | selectattr('status', 'eq', 'PASS') | list | length }}"
+      WARN: "{{ ppv_results | selectattr('status', 'eq', 'WARN') | list | length }}"
+      FAIL: "{{ ppv_results | selectattr('status', 'eq', 'FAIL') | list | length }}"
+      INFO: "{{ ppv_results | selectattr('status', 'eq', 'INFO') | list | length }}"
+      SKIP: "{{ ppv_results | selectattr('status', 'eq', 'SKIP') | list | length }}"
+    ppv_overall: >-
+      {{ 'FAIL' if ppv_results | selectattr('status', 'eq', 'FAIL') | list | length > 0
+         else ('WARN' if ppv_results | selectattr('status', 'eq', 'WARN') | list | length > 0 else 'PASS') }}
+
+- name: Finalize | Build host report record
+  ansible.builtin.set_fact:
+    ppv_host_report:
+      host: "{{ inventory_hostname }}"
+      fqdn: "{{ ansible_fqdn | default(inventory_hostname) }}"
+      address: "{{ ppv_win.network.address | default(ansible_host | default('')) if ppv_win is defined else ansible_host | default('') }}"
+      platform: Windows
+      phase: "{{ ppv_phase }}"
+      overall: "{{ ppv_overall }}"
+      counts: "{{ ppv_counts }}"
+      timestamp: "{{ ppv_run_iso }}"
+      os: "{{ ppv_state.os | default(ansible_distribution | default('Windows')) }}"
+      build_label: OS build
+      build: "{{ ppv_state.build | default(ansible_kernel | default('')) }}"
+      build_before: "{{ ppv_snapshot.build | default('') }}"
+      last_boot: "{{ '%Y-%m-%d %H:%M UTC' | strftime(ppv_state.boot_epoch | default(0) | int, utc=true) }}"
+      rebooted: >-
+        {{ (ppv_state.boot_epoch | default(0) | int) > (ppv_snapshot.epoch | default(9999999999) | int) }}
+      baseline_timestamp: "{{ ppv_snapshot.timestamp | default('') }}"
+      results: "{{ ppv_results }}"
+      cves: "{{ ppv_cve_results }}"
+      baseline_results: "{{ ppv_snapshot.results | default([]) }}"
+      baseline_cves: "{{ ppv_snapshot.cves | default([]) }}"
+
+- name: Finalize | Save baseline / result on the host
+  when: ppv_state is defined
+  block:
+    - name: Finalize | Ensure snapshot directory exists
+      ansible.windows.win_file:
+        path: "{{ ppv_snapshot_dir }}"
+        state: directory
+
+    - name: Finalize | Write snapshot file
+      ansible.windows.win_copy:
+        dest: "{{ ppv_snapshot_dir }}\\{{ 'snapshot.json' if ppv_phase == 'pre' else 'last_post_validation.json' }}"
+        content: >-
+          {{ ppv_state | combine({
+               'phase': ppv_phase,
+               'hostname': inventory_hostname,
+               'change_id': ppv_change_id,
+               'overall': ppv_overall,
+               'results': ppv_results,
+               'cves': ppv_cve_results
+             }) | to_nice_json }}
+
+    - name: Finalize | Keep a timestamped copy of the baseline
+      ansible.windows.win_copy:
+        src: "{{ ppv_snapshot_dir }}\\snapshot.json"
+        dest: "{{ ppv_snapshot_dir }}\\snapshot_{{ ppv_run_iso | regex_replace('[^0-9TZ]', '') }}.json"
+        remote_src: true
+      when: ppv_phase == 'pre'
+
+- name: Finalize | Publish status for AAP workflows
+  ansible.builtin.set_stats:
+    data:
+      post_patch_phase: "{{ ppv_phase }}"
+      post_patch_status: "{{ {inventory_hostname: ppv_overall} }}"
+      post_patch_failures: >-
+        {{ {inventory_hostname: ppv_results | selectattr('status', 'eq', 'FAIL') | map(attribute='key') | list} }}
+      post_patch_cves: >-
+        {{ {inventory_hostname: dict(ppv_cve_results | map(attribute='id') | zip(ppv_cve_results | map(attribute='status')))} }}
+    per_host: false
+    aggregate: true

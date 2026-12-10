@@ -1,0 +1,76 @@
+---
+# =============================================================================
+# post_patch_validation (Windows)
+#   ppv_phase=pre  -> readiness checks + baseline snapshot saved on the host
+#   ppv_phase=post -> same checks, compared to the baseline, CVE verification
+#                     (MSRC fixed build / KB), HTML/JSON report, host fails on FAIL
+# =============================================================================
+- name: Validate role inputs
+  ansible.builtin.assert:
+    that:
+      - ppv_phase in ['pre', 'post']
+    fail_msg: "ppv_phase must be 'pre' or 'post' (got '{{ ppv_phase }}')"
+    quiet: true
+
+- name: Initialise run state
+  ansible.builtin.set_fact:
+    ppv_results: []
+    ppv_cve_results: []
+    ppv_snapshot: {}
+    ppv_cve_list: "{{ ppv_cves | string | upper | regex_findall('CVE-[0-9]{4}-[0-9]{4,}') | unique | list }}"
+    ppv_run_epoch: "{{ now(utc=true).timestamp() | int }}"
+    ppv_run_iso: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+
+- name: Wait for WinRM (tolerates a reboot / update finalisation in progress)
+  ansible.builtin.wait_for_connection:
+    timeout: "{{ ppv_wait_for_connection_timeout }}"
+    sleep: 10
+
+- name: Gather facts
+  ansible.builtin.setup:
+
+- name: Run validation
+  block:
+    - name: Load pre-patch baseline
+      ansible.builtin.include_tasks: snapshot_load.yml
+      when: ppv_phase == 'post'
+
+    - name: Collect system state
+      ansible.builtin.include_tasks: collect.yml
+
+    - name: Verify CVE remediation
+      ansible.builtin.include_tasks: cve.yml
+      when: ppv_cve_list | length > 0
+
+    - name: Evaluate checks
+      ansible.builtin.set_fact:
+        ppv_results: "{{ ppv_results + (lookup('ansible.builtin.template', 'checks.json.j2', convert_data=false) | from_json).results }}"
+
+  rescue:
+    - name: Record unexpected error as a FAIL result
+      ansible.builtin.set_fact:
+        ppv_results: >-
+          {{ ppv_results + [{
+               'key': 'Framework|Validation run', 'group': 'Framework', 'name': 'Validation run',
+               'status': 'FAIL',
+               'value': 'Task failed: ' ~ (ansible_failed_task.name | default('unknown')),
+               'expected': 'All validation tasks complete',
+               'detail': (ansible_failed_result.msg | default(ansible_failed_result.stderr | default('')) | string)[:500]
+             }] }}
+
+- name: Summarise results and save snapshot
+  ansible.builtin.include_tasks: finalize.yml
+
+- name: Build report
+  ansible.builtin.include_tasks: report.yml
+  when: ppv_report_enabled | bool
+
+- name: Fail host when post-patch validation failed
+  ansible.builtin.fail:
+    msg: >-
+      Post-patch validation FAILED on {{ inventory_hostname }}:
+      {{ ppv_results | selectattr('status', 'eq', 'FAIL') | map(attribute='key') | join('; ') }}
+  when:
+    - ppv_phase == 'post'
+    - ppv_fail_host_on_failure | bool
+    - ppv_overall == 'FAIL'

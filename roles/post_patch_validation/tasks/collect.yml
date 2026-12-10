@@ -1,0 +1,54 @@
+---
+# Raw data collection only (read-only). Evaluation lives in templates/checks.json.j2.
+- name: Collect | Host state (single PowerShell round-trip)
+  ansible.windows.win_powershell:
+    script: "{{ lookup('ansible.builtin.file', 'collect_state.ps1') }}"
+    parameters:
+      DnsName: "{{ ppv_dns_test_name }}"
+      HistoryDays: "{{ ppv_history_days | int }}"
+      PortMax: "{{ ppv_port_compare_max | int }}"
+      PingGateway: "{{ ppv_check_gateway_ping | bool }}"
+    depth: 6
+  register: ppv_c_state
+  check_mode: false
+
+- name: Collect | Expose collected state
+  ansible.builtin.set_fact:
+    ppv_win: "{{ ppv_c_state.output[0] }}"
+
+- name: Collect | Search for outstanding updates (read-only)
+  ansible.windows.win_updates:
+    category_names: "{{ ppv_update_categories }}"
+    state: searched
+  register: ppv_c_updates
+  failed_when: false
+  check_mode: false
+  when: "'patch_state' in ppv_checks_enabled or ppv_cve_list | length > 0"
+
+- name: Collect | URL health checks
+  ansible.windows.win_uri:
+    url: "{{ item.url }}"
+    method: "{{ item.method | default('GET') }}"
+    status_code: "{{ item.status_code | default(200) }}"
+    validate_certs: "{{ item.validate_certs | default(true) }}"
+    timeout: "{{ item.timeout | default(15) }}"
+  register: ppv_c_urls
+  failed_when: false
+  loop: "{{ ppv_url_checks }}"
+  loop_control:
+    label: "{{ item.name | default(item.url) }}"
+  when: "'network' in ppv_checks_enabled"
+
+- name: Collect | Custom checks
+  ansible.windows.win_shell: "{{ item.cmd }}"
+  register: ppv_c_custom
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  loop: "{{ ppv_custom_checks }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: "'custom' in ppv_checks_enabled"
+
+- name: Collect | Build current state
+  ansible.builtin.include_tasks: state.yml

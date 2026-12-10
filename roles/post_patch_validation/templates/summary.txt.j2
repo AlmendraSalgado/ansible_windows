@@ -1,0 +1,17 @@
+{%- set post = ppv_phase == 'post' -%}
+==================================================================
+ {{ ppv_report_title }} - {{ 'POST-PATCH VALIDATION' if post else 'PRE-PATCH BASELINE' }}
+{% if ppv_change_id %} Change: {{ ppv_change_id }}
+{% endif %}{% if ppv_cve_list | length %} CVEs:   {{ ppv_cve_list | join(', ') }}
+{% endif %} Report: {{ ppv_report_base }}.html
+==================================================================
+{% for r in ppv_report_records | sort(attribute='host') %}
+[{{ '%-11s' | format(r.overall) }}] {{ r.host }}  pass={{ r.counts.PASS | default(0) }} warn={{ r.counts.WARN | default(0) }} fail={{ r.counts.FAIL | default(0) }}{% if r.build %}  {{ r.build_label }}={{ r.build }}{% endif %}
+
+{% if r.error is defined %}    ! {{ r.error }}
+{% endif %}
+{% for c in r.cves %}    CVE  {{ '%-16s' | format(c.id) }} {{ '%-14s' | format(c.status) }} {{ c.reason | default('') | truncate(90) }}
+{% endfor %}
+{% for x in r.results if x.status in ['FAIL', 'WARN'] and x.group != 'CVE remediation' %}    {{ x.status }} {{ x.group }} / {{ x.name }}: {{ x.value | truncate(80) }}
+{% endfor %}
+{% endfor %}

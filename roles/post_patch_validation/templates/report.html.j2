@@ -1,0 +1,348 @@
+{#- ===========================================================================
+    Patch validation report (shared layout for RHEL and Windows roles).
+    Input: ppv_report_records (list of host records), ppv_phase, ppv_cve_list
+    =========================================================================== -#}
+{%- set records = ppv_report_records -%}
+{%- set post = ppv_phase == 'post' -%}
+{%- set ok_cve = ['REMEDIATED', 'NOT_AFFECTED'] -%}
+{%- set job_id = tower_job_id | default(awx_job_id | default('')) -%}
+{%- set job_name = tower_job_template_name | default(awx_job_template_name | default('')) -%}
+{%- set job_user = tower_user_name | default(awx_user_name | default('')) -%}
+
+{#- ---- fleet aggregates ---- -#}
+{%- set agg = namespace(pass=0, warn=0, fail=0, unreach=0, chk_p=0, chk_w=0, chk_f=0, cve_total=0, cve_ok=0, cve_vuln=0) -%}
+{%- for r in records -%}
+{%-   if r.overall == 'PASS' -%}{%- set agg.pass = agg.pass + 1 -%}
+{%-   elif r.overall == 'WARN' -%}{%- set agg.warn = agg.warn + 1 -%}
+{%-   elif r.overall == 'FAIL' -%}{%- set agg.fail = agg.fail + 1 -%}
+{%-   else -%}{%- set agg.unreach = agg.unreach + 1 -%}{%- endif -%}
+{%-   set agg.chk_p = agg.chk_p + (r.counts.PASS | default(0) | int) -%}
+{%-   set agg.chk_w = agg.chk_w + (r.counts.WARN | default(0) | int) -%}
+{%-   set agg.chk_f = agg.chk_f + (r.counts.FAIL | default(0) | int) -%}
+{%-   for c in r.cves -%}
+{%-     set agg.cve_total = agg.cve_total + 1 -%}
+{%-     if c.status in ok_cve -%}{%- set agg.cve_ok = agg.cve_ok + 1 -%}{%- endif -%}
+{%-     if c.status in ['VULNERABLE', 'PENDING_REBOOT'] -%}{%- set agg.cve_vuln = agg.cve_vuln + 1 -%}{%- endif -%}
+{%-   endfor -%}
+{%- endfor -%}
+{%- set fleet = 'FAIL' if (agg.fail + agg.unreach) > 0 else ('WARN' if agg.warn > 0 else 'PASS') -%}
+{%- set cve_pct = ((agg.cve_ok / agg.cve_total * 100) | round(0) | int) if agg.cve_total > 0 else 0 -%}
+
+{%- macro pill(status, label='') -%}
+<span class="pill s-{{ status | e }}">{{ (label or status) | replace('_', ' ') | e }}</span>
+{%- endmacro -%}
+{%- macro sev(level) -%}
+{%- if level -%}<span class="sev sev-{{ level | lower | e }}">{{ level | e }}</span>{%- endif -%}
+{%- endmacro -%}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ ppv_report_title | e }} - {{ 'Post-patch validation' if post else 'Pre-patch baseline' }}</title>
+<style>
+  :root {
+    --bg: #f4f6f9; --card: #fff; --ink: #1f2933; --muted: #616e7c; --line: #e4e7eb;
+    --pass: #1f8a4c; --pass-bg: #e3f5ea; --warn: #b26b00; --warn-bg: #fff3dc;
+    --fail: #c62828; --fail-bg: #fde8e8; --info: #2f5fa8; --info-bg: #e6eefa;
+    --skip: #7b8794; --skip-bg: #eef0f2; --accent: #ee0000; --head: #151a21;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 -apple-system, "Segoe UI", "Red Hat Text", Roboto, Helvetica, Arial, sans-serif;
+         background: var(--bg); color: var(--ink); }
+  a { color: var(--info); text-decoration: none; } a:hover { text-decoration: underline; }
+  header { background: var(--head); color: #fff; padding: 22px 32px; border-bottom: 4px solid var(--accent); }
+  header h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; }
+  header .meta { color: #c4cdd5; font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px 22px; }
+  header .meta b { color: #fff; font-weight: 600; }
+  .phase { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
+           margin-left: 10px; vertical-align: middle; background: {{ '#2f5fa8' if not post else '#444' }}; }
+  main { padding: 24px 32px 48px; max-width: 1500px; margin: 0 auto; }
+  h2 { font-size: 17px; margin: 30px 0 12px; display: flex; align-items: center; gap: 10px; }
+  h2 .count { color: var(--muted); font-weight: 400; font-size: 14px; }
+  .banner { padding: 14px 18px; border-radius: 8px; font-weight: 600; font-size: 15px; margin-bottom: 18px;
+            display: flex; align-items: center; gap: 12px; }
+  .banner.s-PASS { background: var(--pass-bg); color: var(--pass); border-left: 6px solid var(--pass); }
+  .banner.s-WARN { background: var(--warn-bg); color: var(--warn); border-left: 6px solid var(--warn); }
+  .banner.s-FAIL { background: var(--fail-bg); color: var(--fail); border-left: 6px solid var(--fail); }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .kpi { background: var(--card); border-radius: 8px; padding: 14px 16px; border: 1px solid var(--line); }
+  .kpi .v { font-size: 26px; font-weight: 700; } .kpi .l { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .kpi.pass .v { color: var(--pass); } .kpi.warn .v { color: var(--warn); } .kpi.fail .v { color: var(--fail); }
+  .bar { height: 6px; background: var(--fail-bg); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--pass); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; margin-bottom: 14px; }
+  .cve-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .cve-head .id { font-size: 16px; font-weight: 700; }
+  .cve-head .title { color: var(--ink); font-weight: 500; }
+  .facts { display: flex; flex-wrap: wrap; gap: 4px 20px; color: var(--muted); font-size: 13px; margin: 4px 0 10px; }
+  .facts b { color: var(--ink); font-weight: 600; }
+  .desc { color: #3e4c59; font-size: 13px; margin: 6px 0; }
+  details.more > summary { cursor: pointer; color: var(--info); font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: #f8f9fb; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); font-weight: 600; }
+  table.grid { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  tr.group td { background: #f1f3f6; font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: #3e4c59; }
+  tr.changed td:first-child { box-shadow: inset 3px 0 0 var(--info); }
+  td.small, .small { font-size: 12px; color: var(--muted); }
+  td.mono, .mono { font-family: SFMono-Regular, Consolas, "Liberation Mono", monospace; font-size: 12px; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 700;
+          letter-spacing: .03em; white-space: nowrap; text-transform: uppercase; }
+  .s-PASS, .s-REMEDIATED { background: var(--pass-bg); color: var(--pass); }
+  .s-NOT_AFFECTED { background: #eaf4ee; color: #4f7d60; }
+  .s-WARN, .s-NO_FIX, .s-PENDING_REBOOT, .s-NOT_FOUND { background: var(--warn-bg); color: var(--warn); }
+  .s-FAIL, .s-VULNERABLE, .s-UNREACHABLE { background: var(--fail-bg); color: var(--fail); }
+  .s-INFO { background: var(--info-bg); color: var(--info); }
+  .s-SKIP, .s-UNKNOWN, .s-UNVERIFIED, .s-NA { background: var(--skip-bg); color: var(--skip); }
+  .sev { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; color: #fff; text-transform: uppercase; }
+  .sev-critical { background: #8b0000; } .sev-important, .sev-high { background: #d9480f; }
+  .sev-moderate, .sev-medium { background: #c99700; } .sev-low { background: #5c7080; }
+  .arrow { color: var(--muted); padding: 0 4px; }
+  .matrix td, .matrix th { text-align: center; } .matrix td:first-child, .matrix th:first-child { text-align: left; }
+  details.host { background: var(--card); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; }
+  details.host > summary { list-style: none; cursor: pointer; padding: 12px 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  details.host > summary::-webkit-details-marker { display: none; }
+  details.host > summary::before { content: "\25B8"; color: var(--muted); transition: transform .15s; }
+  details.host[open] > summary::before { transform: rotate(90deg); }
+  details.host > summary .hn { font-weight: 700; font-size: 15px; }
+  details.host > summary .counts { margin-left: auto; display: flex; gap: 6px; }
+  details.host .body { padding: 0 16px 16px; }
+  details.host h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 16px 0 8px; }
+  ul.ev { margin: 0; padding-left: 16px; } ul.ev li { font-family: SFMono-Regular, Consolas, monospace; font-size: 11.5px; }
+  .toolbar { display: flex; gap: 8px; margin: 0 0 12px; }
+  .toolbar button { border: 1px solid var(--line); background: var(--card); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  .toolbar button.active { background: var(--head); color: #fff; border-color: var(--head); }
+  body.problems tr.ok { display: none; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; padding: 20px; }
+  @media print {
+    body { background: #fff; } header { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .toolbar { display: none; } details.host, .card { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>{{ ppv_report_title | e }} <span class="phase">{{ 'POST-PATCH VALIDATION' if post else 'PRE-PATCH BASELINE' }}</span></h1>
+  <div class="meta">
+    <span>Generated <b>{{ ppv_report_stamp | regex_replace('^(\\d{4})(\\d{2})(\\d{2})T(\\d{2})(\\d{2})(\\d{2})Z$', '\\1-\\2-\\3 \\4:\\5:\\6 UTC') }}</b></span>
+    {%- if ppv_change_id %}<span>Change <b>{{ ppv_change_id | e }}</b></span>{% endif %}
+    {%- if ppv_change_description %}<span>{{ ppv_change_description | e }}</span>{% endif %}
+    {%- if job_id %}<span>AAP job <b>#{{ job_id | e }}</b>{% if job_name %} &middot; {{ job_name | e }}{% endif %}</span>{% endif %}
+    {%- if job_user %}<span>Launched by <b>{{ job_user | e }}</b></span>{% endif %}
+    <span>Hosts <b>{{ records | length }}</b></span>
+    {%- if ppv_cve_list | length %}<span>Target CVEs <b>{{ ppv_cve_list | join(', ') }}</b></span>{% endif %}
+  </div>
+</header>
+<main>
+
+{#- ================================================================ SUMMARY #}
+<div class="banner s-{{ fleet }}">
+  {{ pill(fleet) }}
+  {%- if post -%}
+    {%- if fleet == 'PASS' %} All hosts passed post-patch validation{% if agg.cve_total %} and every targeted CVE is remediated{% endif %}.
+    {%- elif fleet == 'WARN' %} Patching validated with warnings - review the items below.
+    {%- else %} Post-patch validation found failures on {{ agg.fail + agg.unreach }} host(s) - action required.
+    {%- endif -%}
+  {%- else -%}
+    {%- if fleet == 'PASS' %} All hosts are ready for patching. Baseline captured.
+    {%- elif fleet == 'WARN' %} Baseline captured - some hosts have warnings to review before patching.
+    {%- else %} Baseline captured - {{ agg.fail + agg.unreach }} host(s) are NOT ready for patching.
+    {%- endif -%}
+  {%- endif %}
+</div>
+
+<div class="kpis">
+  <div class="kpi"><div class="v">{{ records | length }}</div><div class="l">Hosts</div></div>
+  <div class="kpi pass"><div class="v">{{ agg.pass }}</div><div class="l">Passed</div></div>
+  <div class="kpi warn"><div class="v">{{ agg.warn }}</div><div class="l">Warnings</div></div>
+  <div class="kpi fail"><div class="v">{{ agg.fail }}</div><div class="l">Failed</div></div>
+  <div class="kpi fail"><div class="v">{{ agg.unreach }}</div><div class="l">Unreachable</div></div>
+  {%- if agg.cve_total %}
+  <div class="kpi {{ 'pass' if cve_pct == 100 else ('warn' if post else '') }}">
+    {%- if post %}
+    <div class="v">{{ cve_pct }}%</div><div class="l">CVE remediation ({{ agg.cve_ok }}/{{ agg.cve_total }} host&times;CVE)</div>
+    <div class="bar"><span style="width: {{ cve_pct }}%"></span></div>
+    {%- else %}
+    <div class="v">{{ agg.cve_vuln }}</div><div class="l">Host&times;CVE exposures to remediate</div>
+    {%- endif %}
+  </div>
+  {%- endif %}
+  <div class="kpi"><div class="v" style="font-size:18px">
+    <span style="color:var(--pass)">{{ agg.chk_p }}</span> /
+    <span style="color:var(--warn)">{{ agg.chk_w }}</span> /
+    <span style="color:var(--fail)">{{ agg.chk_f }}</span></div>
+    <div class="l">Checks pass / warn / fail</div></div>
+</div>
+
+{#- ================================================================ CVEs #}
+{%- if ppv_cve_list | length %}
+<h2>Targeted CVEs <span class="count">{{ ppv_cve_list | length }}</span></h2>
+{%- for id in ppv_cve_list %}
+{%-   set occ = namespace(items=[], refs=[], fixes=[]) -%}
+{%-   for r in records -%}
+{%-     for c in r.cves if c.id == id -%}
+{%-       set pre_c = (r.baseline_cves | default([]) | selectattr('id', 'eq', id) | list | first) | default({}, true) -%}
+{%-       set occ.items = occ.items + [{'host': r.host, 'c': c, 'pre': pre_c}] -%}
+{%-       set occ.refs = occ.refs + (c.refs | default([])) -%}
+{%-       set occ.fixes = occ.fixes + (c.fixes | default([])) -%}
+{%-     endfor -%}
+{%-   endfor -%}
+{%-   set metas = occ.items | map(attribute='c') | list -%}
+{%-   set m = (metas | selectattr('title') | list | first) | default(metas | first | default({'id': id}), true) -%}
+<div class="card" id="{{ id | e }}">
+  <div class="cve-head">
+    <span class="id"><a href="{{ m.url | default('https://www.cve.org/CVERecord?id=' ~ id) | e }}" target="_blank" rel="noopener">{{ id | e }}</a></span>
+    {{ sev(m.severity | default('')) }}
+    {%- if m.title | default('') %}<span class="title">{{ m.title | e }}</span>{% endif %}
+  </div>
+  <div class="facts">
+    {%- if m.cvss | default('') %}<span>CVSS <b>{{ m.cvss | e }}</b> <span class="mono">{{ m.cvss_vector | default('') | e }}</span></span>{% endif %}
+    {%- if m.public_date | default('') %}<span>Published <b>{{ m.public_date | e }}</b></span>{% endif %}
+    {%- if m.impact | default('') %}<span>Impact <b>{{ m.impact | e }}</b></span>{% endif %}
+    {%- if m.exploited | default('') %}<span>Exploited <b>{{ m.exploited | e }}</b></span>{% endif %}
+    {%- if m.product | default('') %}<span>Product <b>{{ m.product | e }}</b></span>{% endif %}
+    {%- if not (m.api_ok | default(false)) %}<span>{{ pill('SKIP', 'vendor data unavailable') }}</span>{% endif %}
+  </div>
+  {%- if occ.refs | length %}
+  <div class="facts"><span>Advisories / KBs:
+    {%- for ref in occ.refs | unique %} <a href="{{ ref.split('|')[1] | default('#') | e }}" target="_blank" rel="noopener">{{ ref.split('|')[0] | e }}</a>{% if not loop.last %},{% endif %}{% endfor %}</span></div>
+  {%- endif %}
+  {%- if occ.fixes | length %}
+  <div class="facts"><span>Fixed in: <span class="mono">{{ occ.fixes | unique | join(', ') | e }}</span></span></div>
+  {%- endif %}
+  {%- if m.details | default('') %}<div class="desc">{{ m.details | e }}</div>{% endif %}
+  {%- if m.statement | default('') or m.mitigation | default('') %}
+  <details class="more"><summary>Vendor statement &amp; mitigation</summary>
+    {%- if m.statement | default('') %}<p class="desc"><b>Statement:</b> {{ m.statement | e }}</p>{% endif %}
+    {%- if m.mitigation | default('') %}<p class="desc"><b>Mitigation:</b> {{ m.mitigation | striptags | e }}</p>{% endif %}
+  </details>
+  {%- endif %}
+  <table class="grid matrix" style="margin-top:10px">
+    <tr><th>Host</th>{% if post %}<th>Before patching</th><th></th>{% endif %}<th>{{ 'After patching' if post else 'Current status' }}</th><th style="text-align:left">Evidence</th></tr>
+    {%- for it in occ.items %}
+    <tr>
+      <td><a href="#host-{{ it.host | e }}">{{ it.host | e }}</a></td>
+      {%- if post %}
+      <td>{{ pill(it.pre.status | default('NA'), it.pre.status | default('no baseline')) }}</td><td class="arrow">&rarr;</td>
+      {%- endif %}
+      <td>{{ pill(it.c.status) }}</td>
+      <td style="text-align:left" class="small">{{ it.c.reason | default('') | e }}</td>
+    </tr>
+    {%- endfor %}
+  </table>
+</div>
+{%- endfor %}
+{%- endif %}
+
+{#- ================================================================ HOSTS #}
+<h2>Host overview <span class="count">{{ records | length }}</span></h2>
+<table class="grid">
+  <tr><th>Host</th><th>Status</th><th>OS</th><th>Build / kernel</th>{% if post %}<th>Rebooted</th>{% endif %}<th>Last boot</th>
+      {%- if ppv_cve_list | length %}<th>CVEs OK</th>{% endif %}<th>Pass</th><th>Warn</th><th>Fail</th></tr>
+  {%- for r in records | sort(attribute='host') %}
+  {%- set c_ok = r.cves | selectattr('status', 'in', ok_cve) | list | length %}
+  <tr>
+    <td><a href="#host-{{ r.host | e }}"><b>{{ r.host | e }}</b></a><div class="small">{{ r.address | default('') | e }}</div></td>
+    <td>{{ pill(r.overall) }}</td>
+    <td>{{ r.os | default('') | e }}</td>
+    <td class="mono">{% if post and r.build_before and r.build_before != r.build %}{{ r.build_before | e }}<span class="arrow">&rarr;</span>{% endif %}{{ r.build | default('') | e }}</td>
+    {%- if post %}<td>{% if r.overall == 'UNREACHABLE' %}-{% elif r.baseline_timestamp %}{{ pill('PASS', 'yes') if r.rebooted else pill('WARN', 'no') }}{% else %}<span class="small">no baseline</span>{% endif %}</td>{% endif %}
+    <td class="small">{{ r.last_boot | default('') | e }}</td>
+    {%- if ppv_cve_list | length %}<td>{{ c_ok }}/{{ r.cves | length }}</td>{% endif %}
+    <td style="color:var(--pass)">{{ r.counts.PASS | default(0) }}</td>
+    <td style="color:var(--warn)">{{ r.counts.WARN | default(0) }}</td>
+    <td style="color:var(--fail)"><b>{{ r.counts.FAIL | default(0) }}</b></td>
+  </tr>
+  {%- endfor %}
+</table>
+
+{#- ================================================================ DETAILS #}
+<h2>Host details</h2>
+<div class="toolbar">
+  <button id="btn-all" class="active" onclick="setFilter(false)">All checks</button>
+  <button id="btn-prob" onclick="setFilter(true)">Problems only</button>
+  <button onclick="toggleAll(true)">Expand all</button>
+  <button onclick="toggleAll(false)">Collapse all</button>
+</div>
+{%- for r in records | sort(attribute='host') %}
+{%- set pre = dict(r.baseline_results | default([]) | map(attribute='key') | zip(r.baseline_results | default([]))) %}
+<details class="host" id="host-{{ r.host | e }}"{% if r.overall in ['FAIL', 'UNREACHABLE'] %} open{% endif %}>
+  <summary>
+    <span class="hn">{{ r.host | e }}</span>{{ pill(r.overall) }}
+    <span class="small">{{ r.os | default('') | e }}{% if r.build %} &middot; {{ r.build_label | default('') | e }} {{ r.build | e }}{% endif %}</span>
+    <span class="counts">
+      <span class="pill s-PASS">{{ r.counts.PASS | default(0) }} pass</span>
+      <span class="pill s-WARN">{{ r.counts.WARN | default(0) }} warn</span>
+      <span class="pill s-FAIL">{{ r.counts.FAIL | default(0) }} fail</span>
+    </span>
+  </summary>
+  <div class="body">
+  {%- if r.error is defined %}
+    <p>{{ pill('UNREACHABLE') }} {{ r.error | e }}</p>
+  {%- else %}
+    <div class="facts">
+      <span>FQDN <b>{{ r.fqdn | default(r.host) | e }}</b></span>
+      <span>Validated <b>{{ r.timestamp | default('') | e }}</b></span>
+      {%- if post %}<span>Baseline <b>{{ r.baseline_timestamp or 'none' }}</b></span>{% endif %}
+      <span>Last boot <b>{{ r.last_boot | default('') | e }}</b></span>
+      {%- if post and r.build_before %}<span>{{ r.build_label | e }} <b class="mono">{{ r.build_before | e }} &rarr; {{ r.build | e }}</b></span>{% endif %}
+    </div>
+
+    {%- if r.cves | length %}
+    <h3>CVE remediation</h3>
+    <table class="grid">
+      <tr><th style="width:190px">CVE</th><th>Severity</th>{% if post %}<th>Before</th>{% endif %}<th>{{ 'After' if post else 'Status' }}</th><th>Evidence</th></tr>
+      {%- for c in r.cves %}
+      {%- set pc = (r.baseline_cves | default([]) | selectattr('id', 'eq', c.id) | list | first) | default({}, true) %}
+      <tr class="{{ 'ok' if c.status in ok_cve else '' }}">
+        <td><a href="#{{ c.id | e }}"><b>{{ c.id | e }}</b></a><div class="small">{{ c.title | default('') | e }}</div></td>
+        <td>{{ sev(c.severity | default('')) }}</td>
+        {%- if post %}<td>{{ pill(pc.status | default('NA'), pc.status | default('n/a')) }}</td>{% endif %}
+        <td>{{ pill(c.status) }}</td>
+        <td><div class="small">{{ c.reason | default('') | e }}</div>
+          {%- if c.evidence | default([]) | length %}<ul class="ev">{% for e in c.evidence %}<li>{{ e | e }}</li>{% endfor %}</ul>{% endif %}</td>
+      </tr>
+      {%- endfor %}
+    </table>
+    {%- endif %}
+
+    <h3>Health checks</h3>
+    <table class="grid">
+      <tr><th style="width:28%">Check</th>{% if post %}<th style="width:16%">Before</th>{% endif %}<th>Result</th><th>Value</th><th>Expected</th><th>Detail</th></tr>
+      {%- for g in r.results | rejectattr('group', 'eq', 'CVE remediation') | map(attribute='group') | unique %}
+      <tr class="group"><td colspan="{{ 6 if post else 5 }}">{{ g | e }}</td></tr>
+      {%- for x in r.results | selectattr('group', 'eq', g) %}
+      {%- set p = pre[x.key] | default({}) if x.key in pre else {} %}
+      {%- set changed = post and p and p.status != x.status and not (p.status in ['INFO', 'SKIP'] and x.status in ['PASS', 'INFO', 'SKIP']) %}
+      <tr class="{{ 'ok' if x.status in ['PASS', 'INFO', 'SKIP'] else '' }}{{ ' changed' if changed else '' }}">
+        <td>{{ x.name | e }}</td>
+        {%- if post %}<td>{% if p %}{{ pill(p.status) }}<div class="small">{{ p.value | truncate(60) | e }}</div>{% else %}<span class="small">-</span>{% endif %}</td>{% endif %}
+        <td>{{ pill(x.status) }}</td>
+        <td>{{ x.value | e }}</td>
+        <td class="small">{{ x.expected | e }}</td>
+        <td class="small">{{ x.detail | e }}</td>
+      </tr>
+      {%- endfor %}
+      {%- endfor %}
+    </table>
+  {%- endif %}
+  </div>
+</details>
+{%- endfor %}
+</main>
+<footer>
+  Generated by Ansible role <b>post_patch_validation</b> ({{ ppv_report_platform | e }}) &middot;
+  phase <b>{{ ppv_phase }}</b> &middot; rows with a blue edge changed status since the baseline
+</footer>
+<script>
+  function setFilter(on) {
+    document.body.classList.toggle('problems', on);
+    document.getElementById('btn-prob').classList.toggle('active', on);
+    document.getElementById('btn-all').classList.toggle('active', !on);
+  }
+  function toggleAll(open) { document.querySelectorAll('details.host').forEach(function (d) { d.open = open; }); }
+  window.addEventListener('beforeprint', function () { toggleAll(true); });
+</script>
+</body>
+</html>

@@ -1,0 +1,138 @@
+---
+# =============================================================================
+# post_patch_validation (Windows) - defaults
+# Every value here can be overridden from extra vars / an AAP survey.
+# =============================================================================
+
+# pre  = capture baseline before patching (readiness, no host failures)
+# post = validate after patching and compare against the baseline
+ppv_phase: post
+
+# --- Change / CVE context ----------------------------------------------------
+# CVEs being remediated. List or comma/space separated string. A KB mapping can
+# be appended per CVE ("CVE-2024-38063:KB5041160,KB5041578") - optional when the
+# MSRC lookup is enabled, it resolves KBs + fixed OS build automatically.
+ppv_cves: []
+ppv_cve_kbs: {}               # optional dict form: {CVE-2024-38063: [KB5041160]}
+ppv_change_id: ""
+ppv_change_description: ""
+
+# Enrich CVEs from the Microsoft Security Update Guide API (runs on the
+# controller/EE, needs HTTPS egress to api.msrc.microsoft.com).
+ppv_cve_api_lookup: true
+ppv_msrc_api_url: https://api.msrc.microsoft.com/sug/v2.0/en-US
+ppv_cve_api_validate_certs: true
+
+# --- Which check groups run --------------------------------------------------
+ppv_checks_enabled:
+  - reboot
+  - patch_state
+  - services
+  - disk
+  - resources
+  - network
+  - time
+  - security
+  - eventlog
+  - apps
+  - custom
+
+# --- Snapshot (baseline) -----------------------------------------------------
+ppv_snapshot_dir: C:\ProgramData\Ansible\PostPatchValidation
+ppv_snapshot_max_age_hours: 168
+
+# --- Reachability / reboot ---------------------------------------------------
+ppv_wait_for_connection_timeout: 1800   # cumulative updates can take a while to finish on boot
+ppv_expect_reboot: true
+
+# --- Patch state -------------------------------------------------------------
+ppv_update_categories:
+  - SecurityUpdates
+  - CriticalUpdates
+  - UpdateRollups
+ppv_update_search: true                 # win_updates state=searched (read-only)
+ppv_fail_on_pending_security: false     # post: FAIL (true) or WARN (false) when updates remain
+ppv_history_days: 30                    # window for hotfix / update history evidence
+
+# --- Services ----------------------------------------------------------------
+ppv_required_services:
+  - WinRM
+  - EventLog
+  - W32Time
+  - Dnscache
+  - LanmanServer
+  - LanmanWorkstation
+  - RpcSs
+  - Schedule
+# Glob patterns ignored for "auto-start not running" and "running before vs after"
+ppv_service_compare_ignore:
+  - gupdate
+  - gupdatem
+  - edgeupdate
+  - edgeupdatem
+  - MicrosoftEdgeElevationService
+  - MapsBroker
+  - sppsvc
+  - RemoteRegistry
+  - tiledatamodelsvc
+  - WbioSrvc
+  - CDPSvc
+  - ShellHWDetection
+  - TrustedInstaller
+  - wuauserv
+  - BITS
+  - UsoSvc
+  - DoSvc
+  - WaaSMedicSvc
+  - msiserver
+  - AppXSvc
+  - ClipSVC
+  - InstallService
+  - TokenBroker
+  - Amazon EC2Launch      # EC2Launch v2 runs at boot then stops
+  - AWSLiteAgent
+  - "*_?????"
+  - "*_??????"
+
+# --- Disk --------------------------------------------------------------------
+ppv_disk_warn_pct: 85
+ppv_disk_fail_pct: 95
+ppv_system_drive_min_free_gb: 10        # pre: FAIL below this (CU needs space)
+
+# --- Resources ---------------------------------------------------------------
+ppv_mem_min_avail_pct: 10
+ppv_cpu_warn_pct: 90
+
+# --- Network -----------------------------------------------------------------
+ppv_dns_test_name: www.microsoft.com
+ppv_check_gateway_ping: true
+ppv_port_compare_max: 49151             # ignore dynamic RPC ports (49152+)
+ppv_port_compare_ignore: []
+# - name: IIS default site
+#   url: http://localhost/
+#   status_code: 200
+ppv_url_checks: []
+
+# --- Time --------------------------------------------------------------------
+ppv_time_max_sync_age_hours: 24
+
+# --- Security ----------------------------------------------------------------
+ppv_defender_sig_max_age_days: 3
+
+# --- Event logs --------------------------------------------------------------
+ppv_eventlog_err_warn: 50
+
+# --- Custom checks (PowerShell) ----------------------------------------------
+# - name: SQL answers
+#   cmd: Invoke-Sqlcmd -Query 'SELECT 1' -ServerInstance localhost
+#   expected_rc: 0
+#   expected_stdout: "1"
+#   severity: FAIL
+ppv_custom_checks: []
+
+# --- Outcome / report --------------------------------------------------------
+ppv_fail_host_on_failure: true
+ppv_report_enabled: true
+ppv_report_dir: "{{ playbook_dir }}/../reports"
+ppv_report_title: "Windows Patch Validation Report"
+ppv_report_platform: windows
