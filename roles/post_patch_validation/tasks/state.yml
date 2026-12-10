@@ -1,0 +1,29 @@
+---
+# Normalised current state used by checks.json.j2 and saved as the baseline.
+- name: State | Build current state (used by checks and baseline)
+  vars:
+    ign_re: >-
+      {{ '^(' ~ (ppv_service_compare_ignore | map('regex_escape') | map('replace', '\*', '.*')
+         | map('replace', '\?', '.') | join('|')) ~ ')$' }}
+  ansible.builtin.set_fact:
+    ppv_service_ignore_re: "{{ ign_re }}"
+    ppv_state:
+      timestamp: "{{ ppv_run_iso }}"
+      epoch: "{{ ppv_run_epoch | int }}"
+      os: "{{ ppv_win.os.caption | default(ansible_distribution) }}"
+      kernel: "{{ ppv_win.os.full_build | default(ansible_kernel) }}"
+      build: "{{ ppv_win.os.full_build | default(ansible_kernel) }}"
+      boot_epoch: "{{ ppv_win.os.last_boot_epoch | default(0) | int }}"
+      running_services: "{{ ppv_win.services.running | default([]) }}"
+      auto_stopped: >-
+        {{ ppv_win.services.auto_stopped | default([]) | rejectattr('trigger') | map(attribute='name')
+           | reject('match', ign_re) | list }}
+      listening_ports: "{{ ppv_win.network.listening | default([]) | map('int') | reject('in', ppv_port_compare_ignore) | list }}"
+      firewall: "{{ ppv_win.firewall | default({}) }}"
+      defender_rtp: "{{ ppv_win.defender.rtp_enabled | default(none) }}"
+      iis_sites: >-
+        {{ dict((ppv_win.apps.iis.sites | default([])) | map(attribute='name')
+                | zip((ppv_win.apps.iis.sites | default([])) | map(attribute='state'))) if ppv_win.apps.iis | default(none) else {} }}
+      iis_pools: >-
+        {{ dict((ppv_win.apps.iis.pools | default([])) | map(attribute='name')
+                | zip((ppv_win.apps.iis.pools | default([])) | map(attribute='state'))) if ppv_win.apps.iis | default(none) else {} }}

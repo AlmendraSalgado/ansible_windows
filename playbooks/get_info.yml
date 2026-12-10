@@ -1,12 +1,22 @@
 ---
-- name: Install the iis web service
-  hosts: all
-  
+- name: Gather Windows host info
+  hosts: windows
+  gather_facts: false
+
   tasks:
-    - name: ping servers
+    - name: Ping Windows hosts over WinRM
       ansible.windows.win_ping:
 
-    - name: run the setup facts
+    - name: Gather Windows facts
       ansible.windows.setup:
+      register: windows_facts
 
-    
+    - name: Show key host facts
+      ansible.builtin.debug:
+        msg:
+          hostname: "{{ ansible_hostname | default('n/a') }}"
+          fqdn: "{{ ansible_fqdn | default('n/a') }}"
+          os: "{{ ansible_os_name | default('n/a') }} {{ ansible_os_version | default('') }}"
+          ip_addresses: "{{ ansible_ip_addresses | default([]) }}"
+          ansible_user: "{{ ansible_user | default('n/a') }}"
+          ansible_host: "{{ ansible_host | default(inventory_hostname) }}"

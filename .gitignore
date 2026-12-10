@@ -1,0 +1,10 @@
+# Generated patch validation reports
+reports/
+
+# Environment-specific / sensitive - keep local only
+inventory/
+certs/
+ansible.cfg
+*.pfx
+*.pem
+*.key

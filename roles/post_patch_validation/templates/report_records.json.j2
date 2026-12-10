@@ -1,0 +1,17 @@
+{#- One record per play host; hosts that never produced a record are flagged -#}
+{%- set ns = namespace(l=[]) -%}
+{%- for h in ansible_play_hosts_all -%}
+{%-   set hv = hostvars[h] -%}
+{%-   if hv.ppv_host_report is defined -%}
+{%-     set ns.l = ns.l + [hv.ppv_host_report] -%}
+{%-   else -%}
+{%-     set ns.l = ns.l + [{
+          'host': h, 'fqdn': h, 'address': hv.ansible_host | default(''), 'phase': ppv_phase,
+          'overall': 'UNREACHABLE', 'counts': {'PASS': 0, 'WARN': 0, 'FAIL': 0, 'INFO': 0, 'SKIP': 0},
+          'os': '', 'build_label': '', 'build': '', 'build_before': '', 'last_boot': '', 'rebooted': false,
+          'baseline_timestamp': '', 'results': [], 'cves': [], 'baseline_results': [], 'baseline_cves': [],
+          'error': 'Host was unreachable or failed before validation completed'
+        }] -%}
+{%-   endif -%}
+{%- endfor -%}
+{{ {"hosts": ns.l} | to_json }}

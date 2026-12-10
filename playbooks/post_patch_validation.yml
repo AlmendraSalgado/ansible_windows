@@ -1,0 +1,27 @@
+---
+# Post-patch validation for Windows hosts.
+# Run AFTER patching (and reboot). Re-runs every check, compares against the
+# pre-patch baseline, verifies each targeted CVE against the MSRC fixed OS build
+# / KB, renders an HTML/JSON report and fails hosts with FAIL results.
+#
+# AAP: set_stats publishes post_patch_status / post_patch_failures /
+#      post_patch_cves for downstream workflow nodes (notify, ticket, rollback).
+#
+# Extra vars (all optional, see roles/post_patch_validation/defaults/main.yml):
+#   target_hosts:  inventory pattern (default: windows)
+#   ppv_cves:      "CVE-2024-38063, CVE-2024-30078"  (optionally "CVE-...:KB5041160")
+#   ppv_change_id: CHG0012345
+#   ppv_required_services: [WinRM, W3SVC, MSSQLSERVER]
+#   ppv_url_checks / ppv_custom_checks: app-level checks
+#
+# Example:
+#   ansible-playbook playbooks/post_patch_validation.yml -u Administrator -k \
+#     -e 'ppv_cves="CVE-2024-38063"' -e ppv_change_id=CHG0012345
+- name: Post-patch validation (Windows)
+  hosts: "{{ target_hosts | default('windows') }}"
+  gather_facts: false
+
+  roles:
+    - role: ../roles/post_patch_validation
+      vars:
+        ppv_phase: post
